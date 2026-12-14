@@ -155,10 +155,10 @@
         <div class="pr-trip-tools">
           ${['transit','arrived'].includes(step)&&o.status==='out_for_delivery'?`<button type="button" class="btn s" data-trip-action="gps" ${busy||share&&share.id!==o.id?'disabled':''}>${share?.id===o.id?'Stop sharing GPS':'Share live GPS'}</button>`:''}
           ${loaded&&!['offer','delivered'].includes(step)?`<button type="button" class="btn s" data-trip-action="report" ${busy?'disabled':''}>${['transit','arrived'].includes(step)?'Customer unavailable / Report an issue':'Report an issue'}</button>`:''}
-          ${step==='store'?`<button type="button" class="btn s" data-trip-action="pickup-photo" ${busy?'disabled':''}>${o.trip_pickup_photo?'Replace pickup photo':'Add pickup photo'}</button>`:''}
-          ${step==='arrived'?`<button type="button" class="btn s" data-trip-action="proof" ${busy?'disabled':''}>${o.trip_proof?'Replace proof photo':'Add proof photo'}</button>`:''}
+          ${['pickup','store'].includes(step)?`<button type="button" class="btn s" data-trip-action="pickup-photo" ${busy?'disabled':''}>${o.trip_pickup_photo?'Replace store photo':'Send store / order photo'}</button>`:''}
+          ${['transit','arrived'].includes(step)?`<button type="button" class="btn s" data-trip-action="proof" ${busy?'disabled':''}>${o.trip_proof?'Replace house photo':'Send house arrival photo'}</button>`:''}
           ${form==='report'?`<form aria-label="Report delivery issue"><label>Reason <select name="reason" class="pr-trip-select">${reasons.map(([value,name])=>`<option value="${value}" ${value===reportReason?'selected':''}>${name}</option>`).join('')}</select></label><label>Note (optional)<textarea name="note" maxlength="240"></textarea></label><button class="btn p" ${busy?'disabled':''}>Send report</button></form>`:''}
-          ${hasPhoto?`<form aria-label="Attach delivery photo"><label>Delivery photo<input name="photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" ${busy?'disabled':''}></label>${photo?`<img class="pr-trip-photo" alt="Photo preview" src="data:image/jpeg;base64,${photo}">`:''}<button class="btn p" ${!photo||photoLoading||busy?'disabled':''}>Save photo</button></form>`:''}
+          ${hasPhoto?`<form aria-label="Attach delivery photo"><label>${form==='proof'?'Customer house arrival photo':'Store / order arrival photo'}<input name="photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" ${busy?'disabled':''}></label>${photo?`<img class="pr-trip-photo" alt="Photo preview" src="data:image/jpeg;base64,${photo}">`:''}<button class="btn p" ${!photo||photoLoading||busy?'disabled':''}>${photoLoading?'Preparing photo…':'Send photo'}</button></form>`:''}
           ${form==='finish'&&!waitingForGcash?`<form aria-label="Confirm drop-off">${due?`<label><input type="checkbox" name="cash" required> I collected ${money(Number(o.total_amount))} in cash.</label>`:'<p>Confirm that the order reached the customer.</p>'}<button class="btn p" ${busy?'disabled':''}>Complete delivery</button></form>`:''}
         </div>
       </section>`:'<p>This delivery is no longer assigned to you.</p>';
@@ -317,7 +317,7 @@
       event.preventDefault();
       const values=new FormData(event.target);
       if(form==='report')void send('report',{p_reason:values.get('reason'),p_note:values.get('note')},'Issue sent to Papalita.');
-      if((form==='pickup-photo'||form==='proof')&&photo)void send(form==='proof'?'proof':'pickup_photo',{p_photo:photo},'Photo saved.');
+      if((form==='pickup-photo'||form==='proof')&&photo)void send(form==='proof'?'proof':'pickup_photo',{p_photo:photo},form==='proof'?'Customer house arrival photo sent.':'Store / order photo sent.');
       if(form==='finish')void send('deliver',{p_cash_confirmed:values.has('cash')},'Delivery completed.');
     });
     const leaving=()=>{if(gpsWatch!=null)navigator.geolocation.clearWatch(gpsWatch);gpsWatch=null;void stopShare();};
@@ -333,12 +333,25 @@
       locate.type='button';locate.className='btn s sm pr-trip-locate';locate.textContent='My location';
       locate.hidden=true;
       map.ready.then(renderer=>{if(alive())locate.hidden=!renderer;});
-      locate.onclick=()=>{
-        if(gpsWatch!=null)return;
+      const startLocate=(silent=false)=>{
+        if(gpsWatch!=null){map.panToRider();return;}
         gpsWatch=navigator.geolocation.watchPosition(({coords})=>{
-          if(alive()&&!document.hidden)map.gps(coords.latitude,coords.longitude);
-        },()=>{if(gpsWatch!=null)navigator.geolocation.clearWatch(gpsWatch);gpsWatch=null;tell('Your position is unavailable. Check GPS permissions.');},{enableHighAccuracy:true,timeout:10000});
+          if(alive()&&!document.hidden){
+            map.gps(coords.latitude,coords.longitude);
+            locate.textContent='Center on me';
+          }
+        },()=>{
+          if(gpsWatch!=null)navigator.geolocation.clearWatch(gpsWatch);
+          gpsWatch=null;
+          if(!silent)tell('Your position is unavailable. Check GPS permissions.');
+        },{enableHighAccuracy:true,timeout:10000});
       };
+      locate.onclick=()=>startLocate(false);
+      if (navigator.permissions?.query) {
+        void navigator.permissions.query({name:'geolocation'}).then(result=>{
+          if(alive()&&result?.state==='granted')startLocate(true);
+        }).catch(()=>{});
+      }
       dialog.querySelector('[data-trip-map]').before(locate);
     }
     document.addEventListener('visibilitychange',visibility);

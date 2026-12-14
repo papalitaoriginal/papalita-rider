@@ -21,6 +21,26 @@
   const historyDate=new Intl.DateTimeFormat('en-PH',{
     dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Manila'
   });
+  const PHOTO_CACHE_KEY='papalita.rider.photos.v1';
+  async function compressPhoto(file) {
+    if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size>12*1024*1024) {
+      throw Error('Choose a JPEG, PNG or WebP photo under 12 MB.');
+    }
+    const image=await createImageBitmap(file);
+    try {
+      const canvas=document.createElement('canvas');
+      const scale=Math.min(1,960/Math.max(image.width,image.height));
+      canvas.width=Math.max(1,Math.round(image.width*scale));
+      canvas.height=Math.max(1,Math.round(image.height*scale));
+      const ctx=canvas.getContext('2d',{alpha:false});
+      ctx.drawImage(image,0,0,canvas.width,canvas.height);
+      for (const quality of [.75,.55,.35]) {
+        const encoded=canvas.toDataURL('image/jpeg',quality).split(',')[1];
+        if (encoded && encoded.length<=340000) return encoded;
+      }
+      throw Error('The photo is too large. Choose a smaller photo.');
+    } finally { image.close(); }
+  }
 
   function mount(workspace, db, isCurrent, escape, modal) {
     const list=workspace.querySelector('[data-live-jobs]');
@@ -36,12 +56,37 @@
     const refreshButton=workspace.querySelector('[data-live-refresh]');
     const skipped=new Set();
     const availability=workspace.querySelector('[data-rider-availability]');
+    const dashMapNode=workspace.querySelector('[data-dashboard-map]');
+    const dashMapNote=workspace.querySelector('[data-dashboard-map-note]');
+    const dashMapMeta=workspace.querySelector('[data-dashboard-map-meta]');
+    const dashGpsBtn=workspace.querySelector('[data-dashboard-gps]');
+    const dashRouteBtn=workspace.querySelector('[data-dashboard-route]');
     let online=null, savingAvailability=false, mapDialog=null, tripDialog=null, loadingHistory=false;
     let tripEnabled=false, tripUnavailable=false, checkingTrip=false, firstMap=true;
     let dispatch=null, acceptedTripId='';
-    let offers=[], rows=[], view='', selectedId='', key='';
+    let offers=[], rows=[], view='', selectedId='', selectedOfferId='', key='';
     let share=null, requesting=false, refreshing=false, mounted=true, savingOrder=null, jobsRevision=0;
-    let completedId='', confirmedAction=null;
+    let completedId='', confirmedAction=null, photoRevision=0;
+    let dashOfferPins=null, dashLoadingOfferId='', dashGpsWatch=null, dashRouting=false;
+    const photoDrafts=new Map();
+    const savedPhotos=(()=>{try{return JSON.parse(sessionStorage.getItem(PHOTO_CACHE_KEY)||'{}');}catch{return {};}})();
+    const saveSentPhoto=(orderId,kind,base64)=>{
+      if(!savedPhotos[orderId])savedPhotos[orderId]={};
+      savedPhotos[orderId][kind]=base64;
+      try{sessionStorage.setItem(PHOTO_CACHE_KEY,JSON.stringify(savedPhotos));}catch{}
+    };
+    const getPhotoDraft=(orderId,kind)=>{
+      const byOrder=photoDrafts.get(orderId);
+      return byOrder?.[kind]||null;
+    };
+    const setPhotoDraft=(orderId,kind,patch)=>{
+      let byOrder=photoDrafts.get(orderId);
+      if(!byOrder){byOrder={};photoDrafts.set(orderId,byOrder);}
+      byOrder[kind]={...(byOrder[kind]||{}),...patch};
+      photoRevision++;
+    };
+    const dashboardMap=dashMapNode&&window.PapalitaRiderTripMap?.create
+      ? window.PapalitaRiderTripMap.create(dashMapNode,dashMapNote) : null;
     const alive=()=>mounted && workspace.isConnected && isCurrent();
     const tell=message=>{if(info.textContent!==message)info.textContent=message;};
     const rpc=async(name,args)=>{
@@ -56,6 +101,12 @@
     const statusLabel=order=>phaseLabel[order.status]||'Awaiting pickup';
     const dropArea=order=>[order.delivery_pricing?.area,order.delivery_pricing?.barangay||order.barangay,'Alegria']
       .filter(Boolean).join(', ');
+    const payoutAmount=order=>{
+      const q=order.delivery_pricing;
+      if(Number.isFinite(q?.total_centavos))return peso.format(q.total_centavos/100);
+      if(order.delivery_fee!=null&&Number.isFinite(Number(order.delivery_fee)))return peso.format(Number(order.delivery_fee));
+      return 'Rate pending';
+    };
     function deliveryPayout(order) {
       const q=order.delivery_pricing;
       if (!q) return order.delivery_fee == null ? '' :
@@ -68,19 +119,115 @@
       </div>`;
     }
     function offerCard(order) {
-      return `<article class="pr-trip pr-trip-offer">
-        <header class="pr-trip-header"><h2 class="pr-job-alert">New job alert</h2><span class="pr-step">Step 1 of 3</span></header>
-        <dl class="pr-trip-details pr-route-stops">
-          <div><dt>Pick up at</dt><dd>${escape(order.store||'Store')}</dd><span class="pr-order-sub">${escape(order.store_address||'')}</span></div>
-          <div><dt>Drop-off area</dt><dd>${escape(dropArea(order))}</dd></div>
-        </dl>
-        ${deliveryPayout(order)}
-        <p class="pr-status-note">${statusLabel(order)} · ${orderRef(order)}</p>
-        <div class="pr-trip-actions">
+      const q=order.delivery_pricing;
+      const money=cents=>peso.format(cents/100);
+      const roadMeters=q?.road_m;
+      const eta=Number.isFinite(roadMeters)&&roadMeters>0?Math.max(1,Math.ceil(roadMeters*60/25000)):null;
+      const routeSub=q
+        ? (q.source==='fixed_area'?'Fixed area rate':(roadMeters/1000).toFixed(1)+' km road'+(eta?' · ~'+eta+' min ride':''))
+        : 'Alegria delivery zone';
+      const breakdown=q
+        ? `Base ${money(q.base_centavos)}${q.interior_centavos?' + '+money(q.interior_centavos)+' interior':''}${q.terrain_centavos?' + '+money(q.terrain_centavos)+' upland':''}`
+        : '';
+      const codText=order.cod_due!=null&&Number.isFinite(Number(order.cod_due))
+        ? `Collect ${peso.format(Number(order.cod_due))} COD` : '';
+      return `<article class="pr-trip pr-offer-card">
+        <header class="pr-offer-head">
+          <span class="pr-offer-ref">${orderRef(order)}</span>
+          <span class="pr-offer-meta">${escape(statusLabel(order))}</span>
+        </header>
+        <div class="pr-offer-payout">
+          <div>
+            <span class="pr-offer-payout-label">Delivery payout</span>
+            <strong class="pr-offer-payout-amount">${payoutAmount(order)}</strong>
+          </div>
+          <div class="pr-offer-payout-sub">
+            <strong>${escape(routeSub)}</strong>
+            ${breakdown?`<span>${escape(breakdown)}</span>`:''}
+            ${codText?`<span>${escape(codText)}</span>`:''}
+          </div>
+        </div>
+        <div class="pr-offer-stops">
+          <div class="pr-offer-stop">
+            <span class="pr-offer-stop-kicker">Pick up at store</span>
+            <strong class="pr-offer-stop-title">${escape(order.store||'Store')}</strong>
+            ${order.store_address?`<span class="pr-offer-stop-sub">${escape(order.store_address)}</span>`:''}
+          </div>
+          <div class="pr-offer-stop is-drop">
+            <span class="pr-offer-stop-kicker">Customer order area</span>
+            <strong class="pr-offer-stop-title">${escape(dropArea(order))}</strong>
+            <span class="pr-offer-stop-sub">Exact pin &amp; contact unlock after accepting</span>
+          </div>
+        </div>
+        ${order.items?.length?`<details class="pr-order-items"><summary>${order.items.length} ${order.items.length===1?'item':'items'} in order</summary>
+          <ul>${order.items.map(i=>`<li>${escape(i.qty)} × ${escape(i.name||'Item')}</li>`).join('')}</ul>
+        </details>`:''}
+        <div class="pr-offer-actions">
           ${actionButton(order,'skip','Skip',{style:'s'})}
           ${actionButton(order,tripEnabled?'offer':'claim',tripEnabled?'View offer':'Accept delivery')}
         </div>
       </article>`;
+    }
+    function offerQueue(visible, activeOffer) {
+      if (visible.length<=1) return '';
+      return `<section class="pr-offer-queue" aria-label="More available deliveries">
+        <div class="pr-offer-queue-head">
+          <span>Available queue</span>
+          <span>${visible.length} orders</span>
+        </div>
+        <div class="pr-offer-queue-list">
+          ${visible.map(item=>`<button type="button" class="pr-offer-queue-item" data-delivery-action="select-offer" data-order-id="${escape(item.id)}" aria-current="${item.id===activeOffer.id?'true':'false'}">
+            <span class="pr-offer-queue-main">
+              <strong>${escape(item.store||'Store')}</strong>
+              <span>${escape(dropArea(item))} · ${escape(statusLabel(item))}</span>
+            </span>
+            <span class="pr-offer-queue-pay">${payoutAmount(item)}</span>
+          </button>`).join('')}
+        </div>
+      </section>`;
+    }
+    function photoSlotMarkup(order, kind, heading, desc, hasServerPhoto) {
+      const draft=getPhotoDraft(order.id,kind)||{};
+      const cached=savedPhotos[order.id]?.[kind]||'';
+      const preview=draft.base64||cached;
+      const sent=Boolean(hasServerPhoto||cached);
+      const stateClass=draft.error?'is-error':(sent&&!draft.base64?'is-sent':'');
+      const stateText=draft.loading?'Preparing photo…'
+        :draft.sending?'Sending…'
+        :draft.error?draft.error
+        :draft.base64?'Ready to send'
+        :sent?'Photo sent'
+        :(draft.status||'No photo yet');
+      const sendLabel=kind==='store'?'Send store photo':'Send house photo';
+      return `<div class="pr-photo-slot">
+        <div class="pr-photo-slot-top">
+          <strong>${heading}</strong>
+          <span class="pr-photo-slot-state ${stateClass}">${escape(stateText)}</span>
+        </div>
+        <span class="pr-photo-slot-desc">${desc}</span>
+        ${preview?`<img class="pr-photo-thumb" src="data:image/jpeg;base64,${preview}" alt="${escape(heading)} preview">`:''}
+        <div class="pr-photo-controls">
+          <label class="pr-photo-picker">
+            <span>${draft.base64?'Retake':'Take / choose photo'}</span>
+            <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" data-photo-input="${kind}" data-order-id="${escape(order.id)}" ${draft.loading||draft.sending?'disabled':''}>
+          </label>
+          ${draft.base64?`<button type="button" class="btn p pr-photo-send" data-delivery-action="send-photo" data-order-id="${escape(order.id)}" data-photo-kind="${kind}" ${draft.sending||draft.loading?'disabled':''}>${draft.sending?'Sending…':sendLabel}</button>`:''}
+          ${draft.base64?`<button type="button" class="btn s" data-delivery-action="clear-photo" data-order-id="${escape(order.id)}" data-photo-kind="${kind}" ${draft.sending?'disabled':''}>Remove</button>`:''}
+        </div>
+      </div>`;
+    }
+    function photoProofSection(order) {
+      if (!order.rider_accepted_at) return '';
+      return `<section class="pr-photo-proof" aria-label="Delivery photo proof">
+        <div class="pr-photo-proof-head">
+          <h3>Delivery Photos</h3>
+          <span>Send arrival proof</span>
+        </div>
+        <div class="pr-photo-grid">
+          ${photoSlotMarkup(order,'store','At store / order','Photo when arriving at store or picking up the order',order.trip_pickup_photo)}
+          ${photoSlotMarkup(order,'house','At customer house','Photo when arriving at the house or handing over order',order.trip_proof)}
+        </div>
+      </section>`;
     }
     function assignedCard(order) {
       const accepted=!!order.rider_accepted_at, pickedUp=!!order.rider_picked_up_at;
@@ -115,6 +262,7 @@
         ${deliveryPayout(order)}
         ${cod}
         ${accepted&&!handedOff&&!pickedUp?'<p class="pr-status-note">Wait for the store to select <b>Hand to Rider</b>.</p>':''}
+        ${photoProofSection(order)}
         <div class="pr-trip-actions pr-delivery-actions">
           ${accepted?actionButton(order,'map','Navigate',{style:tripEnabled?'s':pickedUp?'p':'s'}):''}
           ${primary}
@@ -129,12 +277,60 @@
         </div>
       </article>`;
     }
+    function syncDashboardMap(page, visible, active) {
+      if (!dashboardMap) return;
+      if (page === 'available') {
+        const offer = online === false ? null : (visible.find(o => o.id === selectedOfferId) || visible[0]);
+        if (!offer) {
+          dashLoadingOfferId = '';
+          dashOfferPins = null;
+          dashboardMap.show(null);
+          if (dashMapMeta) dashMapMeta.textContent = online === false ? 'Offline · Alegria' : 'Alegria, Surigao del Norte';
+          if (dashRouteBtn) dashRouteBtn.disabled = true;
+          return;
+        }
+        const merged = dashOfferPins?.id === offer.id ? { ...dashOfferPins, ...offer } : offer;
+        dashboardMap.show(merged, 'dispatch');
+        if (dashMapMeta) dashMapMeta.textContent = `${offer.store || 'Store'} → ${dropArea(offer)}`;
+        if (dashRouteBtn) dashRouteBtn.disabled = dashRouting;
+        if (tripEnabled && dashLoadingOfferId !== offer.id) {
+          dashLoadingOfferId = offer.id;
+          void rpc('papalita_rider_trip_offers').then(items => {
+            if (!alive() || !Array.isArray(items)) return;
+            dashOfferPins = items.find(item => item.id === offer.id) || null;
+            if (dashOfferPins) {
+              const latestVisible = offers.filter(o => !skipped.has(o.id));
+              const latestOffer = latestVisible.find(o => o.id === selectedOfferId) || latestVisible[0];
+              if (view === 'available' && latestOffer?.id === offer.id) {
+                dashboardMap.show({ ...dashOfferPins, ...latestOffer }, 'dispatch');
+                if (dashRouteBtn) dashRouteBtn.disabled = dashRouting;
+              }
+            }
+          }).catch(() => {});
+        }
+      } else if (page === 'my') {
+        if (!active) {
+          dashboardMap.show(null);
+          if (dashMapMeta) dashMapMeta.textContent = 'Alegria, Surigao del Norte';
+          if (dashRouteBtn) dashRouteBtn.disabled = true;
+          return;
+        }
+        const phaseName = active.rider_picked_up_at ? 'transit' : active.rider_accepted_at ? 'pickup' : 'offer';
+        dashboardMap.show(active, phaseName);
+        if (dashMapMeta) dashMapMeta.textContent = phaseName === 'transit'
+          ? `${active.store || 'Store'} → ${active.customer || cleanAddress(active.address) || 'Customer'}`
+          : `${active.store || 'Store'} → ${dropArea(active)}`;
+        if (dashRouteBtn) dashRouteBtn.disabled = dashRouting;
+      }
+    }
+
     function paint() {
-      const fingerprint=JSON.stringify([offers,rows,view,selectedId,[...skipped],share?.id,requesting,savingOrder,completedId,online,savingAvailability,tripEnabled]);
+      const fingerprint=JSON.stringify([offers,rows,view,selectedId,selectedOfferId,[...skipped],share?.id,requesting,savingOrder,completedId,online,savingAvailability,tripEnabled,photoRevision]);
       if(key===fingerprint)return;
       key=fingerprint;
       const focused=workspace.contains(document.activeElement)?document.activeElement.dataset.deliveryAction:null;
       const visible=offers.filter(order=>!skipped.has(order.id));
+      const activeOffer=visible.find(order=>order.id===selectedOfferId)||visible[0];
       const active=rows.find(order=>order.id===selectedId)||rows[0];
       const page=view||'available';
       const isDeliveries=page==='available'||page==='my';
@@ -155,14 +351,26 @@
       availability.disabled=savingAvailability||!!savingOrder;
       workspace.querySelector('[data-rider-availability-label]').textContent=online?'Online':'Offline';
       if(!isDeliveries||online===null)return;
+      syncDashboardMap(page,visible,active);
       if(view==='available') {
         list.innerHTML=online===false
-          ? '<section class="pr-no-deliveries"><h2>You’re offline</h2><p>Switch to Online to see new jobs. You can still finish your current deliveries.</p></section>'
-          : visible.length?offerCard(visible[0])
-          :`<section class="pr-no-deliveries"><h2>No available deliveries</h2><p>Deliveries appear here after the store confirms them.</p>
-            ${offers.length?'<button type="button" class="btn s" data-delivery-action="unskip">Show skipped jobs</button>':''}</section>`;
-        if(tripEnabled&&!visible.length)list.insertAdjacentHTML('beforeend',
-          '<button type="button" class="btn s pr-reopen-map" data-delivery-action="dispatch">Open map</button>');
+          ? `<section class="pr-no-deliveries pr-empty-card">
+              <h2>You’re offline</h2>
+              <p>Go online to receive incoming store orders around Alegria. Your accepted deliveries stay available in My Deliveries.</p>
+              <div class="pr-empty-actions">
+                <button type="button" class="btn p" data-delivery-action="go-online" ${savingAvailability?'disabled':''}>${savingAvailability?'Going online…':'Go online'}</button>
+              </div>
+            </section>`
+          : activeOffer ? offerCard(activeOffer)+offerQueue(visible,activeOffer)
+          : `<section class="pr-no-deliveries pr-empty-card">
+              <h2>No available deliveries</h2>
+              <p>Confirmed store orders around Alegria appear here automatically with store and customer drop-off areas.</p>
+              <div class="pr-empty-actions">
+                <button type="button" class="btn s" data-delivery-action="refresh-jobs">Refresh jobs</button>
+                ${offers.length?'<button type="button" class="btn s" data-delivery-action="unskip">Show skipped jobs</button>':''}
+                ${tripEnabled?'<button type="button" class="btn s" data-delivery-action="dispatch">Open full map</button>':''}
+              </div>
+            </section>`;
       } else if(active){
         const index=rows.indexOf(active);
         list.innerHTML=assignedCard(active)+(rows.length>1?`<div class="pr-jobs-nav">
@@ -170,9 +378,9 @@
           <span>${index+1} of ${rows.length}</span>
           <button type="button" class="btn s" data-delivery-action="next" data-order-id="${escape(rows[index+1]?.id||'')}" ${index===rows.length-1?'disabled':''}>Next</button></div>`:'');
       } else {
-        list.innerHTML=`<section class="pr-no-deliveries"><h2>${completedId?'Delivered':'No assigned deliveries'}</h2>
+        list.innerHTML=`<section class="pr-no-deliveries pr-empty-card"><h2>${completedId?'Delivered':'No assigned deliveries'}</h2>
           <p>${completedId?'The customer’s order status is now Delivered.':'Accept a delivery from the Available tab.'}</p>
-          <button type="button" class="btn s" data-delivery-action="available">View available deliveries</button></section>`;
+          <div class="pr-empty-actions"><button type="button" class="btn s" data-delivery-action="available">View available deliveries</button></div></section>`;
       }
       if(focused)Array.from(workspace.querySelectorAll('[data-delivery-action]'))
         .find(button=>button.dataset.deliveryAction===focused&&!button.disabled)?.focus({preventScroll:true});
@@ -397,12 +605,19 @@
         const history=await rpc('papalita_rider_earnings');
         if(!alive())return;
         panel.removeAttribute('role');
-        panel.innerHTML=`<div class="pr-earnings-total">
-          <span>Total delivery earnings</span><strong>${peso.format(Number(history.total))}</strong>
-          <p>${Number(history.count)} completed ${Number(history.count)===1?'delivery':'deliveries'} · full delivery fee</p>
+        const completedCount=Number(history.count)||0;
+        panel.innerHTML=`<div class="pr-earnings-grid">
+          <div class="pr-earnings-total">
+            <span>Total delivery earnings</span><strong>${peso.format(Number(history.total))}</strong>
+            <p>Full delivery fee payout</p>
+          </div>
+          <div class="pr-earnings-total pr-earnings-count">
+            <span>Completed trips</span><strong>${completedCount}</strong>
+            <p>${completedCount===1?'Completed delivery':'Completed deliveries'}</p>
+          </div>
         </div>
         ${history.missing_fees?'<p class="pr-status-note">Some completed orders have no recorded delivery fee.</p>':''}
-        ${history.recent.length?'<h3 class="pr-history-title">Recent deliveries</h3><ul class="pr-history-list">'+history.recent.map(row=>`<li>
+        ${history.recent.length?'<h2 class="pr-history-title">Recent deliveries</h2><ul class="pr-history-list">'+history.recent.map(row=>`<li>
           <div><b>${escape(row.store||'Store')}</b><small>${escape(historyDate.format(new Date(row.delivered_at)))} · #${escape(row.order_id.slice(0,8))}</small></div>
           <strong>${row.earned==null?'Fee unavailable':peso.format(Number(row.earned))}</strong></li>`).join('')+'</ul>'
           :'<p class="pr-status-note">Your completed deliveries will appear here.</p>'}`;
@@ -586,6 +801,51 @@
         if(alive()&&revision!==jobsRevision&&!savingOrder)void refresh();
       }
     }
+    async function sendDeliveryPhoto(order, kind) {
+      const draft=getPhotoDraft(order.id,kind);
+      if (!alive() || !draft?.base64 || draft.sending || draft.loading) return;
+      const base64=draft.base64;
+      setPhotoDraft(order.id,kind,{sending:true,error:'',status:'Sending photo…'});
+      paint();
+      try {
+        const rpcAction=kind==='store'?'pickup_photo':'proof';
+        const result=await rpc('papalita_rider_trip_action',{
+          p_order_id:order.id,
+          p_action:rpcAction,
+          p_photo:base64
+        });
+        if (!alive()) return;
+        if (result?.id!==order.id) throw Error('Could not confirm photo upload. Please try again.');
+        Object.assign(order,result);
+        saveSentPhoto(order.id,kind,base64);
+        setPhotoDraft(order.id,kind,{base64:'',sending:false,error:'',status:kind==='store'?'Store photo sent.':'House arrival photo sent.'});
+        tell(kind==='store'?'Store / order photo sent.':'Customer house arrival photo sent.');
+        paint();
+        void refresh();
+      } catch(error) {
+        if (!alive()) return;
+        setPhotoDraft(order.id,kind,{sending:false,error:error.message||'Could not send photo. Please try again.'});
+        paint();
+      }
+    }
+    const handlePhotoChange=async event=>{
+      const input=event.target.closest('input[data-photo-input]');
+      if (!input) return;
+      const kind=input.dataset.photoInput, id=input.dataset.orderId, file=input.files?.[0];
+      if (!kind || !id || !file) return;
+      setPhotoDraft(id,kind,{loading:true,error:'',status:'Preparing photo…'});
+      paint();
+      try {
+        const base64=await compressPhoto(file);
+        if (!alive()) return;
+        setPhotoDraft(id,kind,{base64,loading:false,error:'',status:'Ready to send'});
+      } catch(error) {
+        if (!alive()) return;
+        setPhotoDraft(id,kind,{loading:false,error:error.message||'Could not read that photo.'});
+      } finally {
+        if (alive()) paint();
+      }
+    };
     const click=event=>{
       const button=event.target.closest('[data-delivery-action]');
       if(!button || button.disabled)return;
@@ -601,15 +861,28 @@
         }
         return;
       }
+      if(action==='select-offer'){selectedOfferId=id;paint();return;}
+      if(action==='go-online'){if(!savingAvailability){availability.checked=true;void setAvailability();}return;}
+      if(action==='refresh-jobs'){void refresh();return;}
       if(action==='previous'||action==='next'){selectedId=id;paint();return;}
       if(action==='unskip'){skipped.clear();paint();return;}
-      if(action==='skip'){skipped.add(id);paint();return;}
+      if(action==='skip'){skipped.add(id);if(selectedOfferId===id)selectedOfferId='';paint();return;}
+      if(action==='clear-photo'){
+        const kind=button.dataset.photoKind;
+        if(kind&&id){setPhotoDraft(id,kind,{base64:'',loading:false,error:'',status:''});paint();}
+        return;
+      }
       if(savingOrder)return;
       if(action==='dispatch'&&tripEnabled){openDispatch();return;}
       if(action==='stop'){void end();return;}
       if(action==='gps'){void start(id);return;}
       const order=(['claim','offer'].includes(action)?offers:rows).find(row=>row.id===id);
       if(!order)return;
+      if(action==='send-photo'){
+        const kind=button.dataset.photoKind;
+        if(kind)void sendDeliveryPhoto(order,kind);
+        return;
+      }
       if(action==='offer'&&tripEnabled){openDispatch(order);return;}
       if(action==='report'){reportProblem(order);return;}
       if(action==='map'){openStreetMap(order);return;}
@@ -631,9 +904,69 @@
       void refresh();
       if(share)sample(share);
     };
+    function startDashboardGps(silent = false) {
+      if (!dashboardMap || dashGpsWatch !== null) return;
+      if (!navigator.geolocation) {
+        if (!silent && dashMapNote) { dashMapNote.textContent = 'Location is unavailable on this device.'; dashMapNote.hidden = false; }
+        return;
+      }
+      if (!silent && dashGpsBtn) dashGpsBtn.textContent = 'Locating…';
+      dashGpsWatch = navigator.geolocation.watchPosition(({ coords }) => {
+        if (!alive() || document.hidden) return;
+        dashboardMap.gps(coords.latitude, coords.longitude);
+        if (dashGpsBtn) dashGpsBtn.textContent = 'Center on me';
+        if (dashRouteBtn) dashRouteBtn.disabled = dashRouting || !dashboardMap.getTarget();
+      }, () => {
+        if (dashGpsWatch !== null) navigator.geolocation.clearWatch(dashGpsWatch);
+        dashGpsWatch = null;
+        if (dashGpsBtn) dashGpsBtn.textContent = 'My location';
+        if (!silent && dashMapNote) { dashMapNote.textContent = 'Could not read GPS location. Allow location permission.'; dashMapNote.hidden = false; }
+      }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
+    }
+    if (dashGpsBtn && dashboardMap) {
+      dashGpsBtn.onclick = () => {
+        if (dashGpsWatch !== null) {
+          dashboardMap.panToRider();
+          return;
+        }
+        startDashboardGps(false);
+      };
+      if (window.isSecureContext && navigator.permissions?.query) {
+        void navigator.permissions.query({ name: 'geolocation' }).then(result => {
+          if (alive() && result?.state === 'granted') startDashboardGps(true);
+        }).catch(() => {});
+      }
+    }
+    if (dashRouteBtn && dashboardMap) {
+      dashRouteBtn.onclick = async () => {
+        if (dashRouting || dashRouteBtn.disabled) return;
+        dashRouting = true;
+        dashRouteBtn.disabled = true;
+        dashRouteBtn.textContent = 'Routing…';
+        try {
+          const result = await dashboardMap.routeToTarget();
+          if (!result && dashMapNote) {
+            dashMapNote.textContent = 'Select an order or turn on My location to draw the route line.';
+            dashMapNote.hidden = false;
+          }
+        } catch {
+          if (dashMapNote) {
+            dashMapNote.textContent = 'Could not calculate road route right now.';
+            dashMapNote.hidden = false;
+          }
+        } finally {
+          dashRouting = false;
+          if (dashRouteBtn.isConnected) {
+            dashRouteBtn.textContent = 'Route';
+            dashRouteBtn.disabled = !dashboardMap.getTarget();
+          }
+        }
+      };
+    }
     document.addEventListener('visibilitychange',visibility);
     window.addEventListener('pagehide',leaving);
     workspace.addEventListener('click',click);
+    workspace.addEventListener('change',handlePhotoChange);
     const refreshView=()=>view==='earnings'?showHistory():refresh();
     refreshButton.addEventListener('click',refreshView);
     availability.addEventListener('change',setAvailability);
@@ -643,9 +976,12 @@
     return ()=>{
       mounted=false;
       clearInterval(poll);
+      if(dashGpsWatch!==null)navigator.geolocation.clearWatch(dashGpsWatch);
+      dashboardMap?.close();
       document.removeEventListener('visibilitychange',visibility);
       window.removeEventListener('pagehide',leaving);
       workspace.removeEventListener('click',click);
+      workspace.removeEventListener('change',handlePhotoChange);
       if(confirmedAction?.open)confirmedAction.close();
       if(dispatch?.dialog.open)dispatch.dialog.close();
       if(tripDialog?.open)tripDialog.close();
