@@ -1,0 +1,7 @@
+{
+  "name": "Papalita Rider",
+  "description": "Papalita's rider workspace for deliveries in Alegria.",
+  "requestFramePermissions": [
+    "geolocation"
+  ]
+}
